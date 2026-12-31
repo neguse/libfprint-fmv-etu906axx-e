@@ -42,7 +42,6 @@ struct _FpiDeviceEgisMoc
   GBytes         *enrollment_nonce;
   gint            max_enroll_stages;
   FpiSsm         *wait_finger_ssm;
-  gint64          wait_finger_start;
   GCancellable   *interrupt_cancellable;
 };
 
@@ -113,6 +112,42 @@ egismoc_validate_response_suffix (const guchar *buffer_in,
 
   fp_dbg ("Response suffix valid: %s", result ? "yes" : "NO");
   return result;
+}
+
+/* Returns a retry error if the sensor reports that it could not read a usable
+ * image, or NULL for any other response. */
+static GError *
+egismoc_read_failure_to_retry (const guint8 *buffer_in,
+                               gsize         length_in)
+{
+  /* "Off center" */
+  if (egismoc_validate_response_suffix (buffer_in,
+                                        length_in,
+                                        rsp_read_offcenter_suffix,
+                                        G_N_ELEMENTS (rsp_read_offcenter_suffix)))
+    return fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
+
+  /* "Sensor is dirty" */
+  if (egismoc_validate_response_prefix (buffer_in,
+                                        length_in,
+                                        rsp_read_dirty_prefix,
+                                        G_N_ELEMENTS (rsp_read_dirty_prefix)))
+    return fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
+                                     "Your device is having trouble recognizing you. "
+                                     "Make sure your sensor is clean.");
+
+  return NULL;
+}
+
+/* The status word that ends every response. */
+static guint16
+egismoc_response_status (const guint8 *buffer_in,
+                         gsize         length_in)
+{
+  if (!buffer_in || length_in < 2)
+    return 0;
+
+  return buffer_in[length_in - 2] << 8 | buffer_in[length_in - 1];
 }
 
 static void
@@ -383,7 +418,6 @@ egismoc_wait_finger_ssm_done (FpiSsm   *ssm,
   g_assert (!self->wait_finger_ssm || self->wait_finger_ssm == ssm);
 
   self->wait_finger_ssm = NULL;
-  self->wait_finger_start = 0;
 
   if (error)
     fpi_ssm_mark_failed (self->task_ssm, error);
@@ -424,6 +458,19 @@ egismoc_finger_on_sensor_cb (FpiUsbTransfer *transfer,
       return;
     }
 
+  /* Arming the sensor while an earlier capture is still pending aborts that
+   * capture and reports so with a success status. The new capture stays armed;
+   * taking this for a finger would abort it in turn, and so on. */
+  if (egismoc_validate_response_prefix (transfer->buffer,
+                                        transfer->actual_length,
+                                        rsp_capture_aborted_prefix,
+                                        G_N_ELEMENTS (rsp_capture_aborted_prefix)))
+    {
+      fp_dbg ("Ignoring abort notice for an earlier capture");
+      fpi_ssm_jump_to_state (transfer->ssm, WAIT_FINGER_NOT_ON_SENSOR);
+      return;
+    }
+
   /* finger is "present" when the interrupt ends in the expected status. */
   if (egismoc_validate_response_suffix (transfer->buffer,
                                         transfer->actual_length,
@@ -450,28 +497,20 @@ egismoc_wait_finger_run_state (FpiSsm   *ssm,
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case WAIT_FINGER_NOT_ON_SENSOR:
-      if (self->wait_finger_start + EGISMOC_FINGER_ON_SENSOR_TIMEOUT_USEC > g_get_monotonic_time ())
-        {
-          transfer = fpi_usb_transfer_new (device);
-          fpi_usb_transfer_fill_interrupt (transfer, EGISMOC_EP_CMD_INTERRUPT_IN,
-                                           EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH);
+      /* How long to wait for a finger is up to the caller, who can cancel. */
+      transfer = fpi_usb_transfer_new (device);
+      fpi_usb_transfer_fill_interrupt (transfer, EGISMOC_EP_CMD_INTERRUPT_IN,
+                                       EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH);
 
-          transfer->ssm = ssm;
-          /* Interrupt on this device always returns 1 byte short; this is expected */
-          transfer->short_is_error = FALSE;
+      transfer->ssm = ssm;
+      /* Interrupt on this device always returns 1 byte short; this is expected */
+      transfer->short_is_error = FALSE;
 
-          fpi_usb_transfer_submit (g_steal_pointer (&transfer),
-                                   EGISMOC_USB_INTERRUPT_TIMEOUT,
-                                   self->interrupt_cancellable,
-                                   egismoc_finger_on_sensor_cb,
-                                   NULL);
-        }
-      else
-        {
-          fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                                              "Timed out trying to detect "
-                                                              "finger on sensor"));
-        }
+      fpi_usb_transfer_submit (g_steal_pointer (&transfer),
+                               0,
+                               self->interrupt_cancellable,
+                               egismoc_finger_on_sensor_cb,
+                               NULL);
       break;
 
     case WAIT_FINGER_ON_SENSOR:
@@ -489,7 +528,6 @@ egismoc_wait_finger_on_sensor (FpDevice *device)
 
   g_clear_object (&self->interrupt_cancellable);
   self->interrupt_cancellable = g_cancellable_new ();
-  self->wait_finger_start = g_get_monotonic_time ();
 
   fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
 
@@ -971,24 +1009,8 @@ egismoc_read_capture_cb (FpDevice     *device,
   else
     {
       /* If not success then the sensor can either report "off center" or "sensor is dirty" */
-
-      /* "Off center" */
-      if (egismoc_validate_response_suffix (buffer_in,
-                                            length_in,
-                                            rsp_read_offcenter_suffix,
-                                            G_N_ELEMENTS (rsp_read_offcenter_suffix)))
-        error = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
-
-      /* "Sensor is dirty" */
-      else if (egismoc_validate_response_prefix (buffer_in,
-                                                 length_in,
-                                                 rsp_read_dirty_prefix,
-                                                 G_N_ELEMENTS (rsp_read_dirty_prefix)))
-        error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
-                                          "Your device is having trouble recognizing you. "
-                                          "Make sure your sensor is clean.");
-
-      else
+      error = egismoc_read_failure_to_retry (buffer_in, length_in);
+      if (!error)
         {
           fpi_ssm_mark_failed (self->task_ssm,
                                fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
@@ -1305,9 +1327,56 @@ egismoc_identify_complete_cb (FpDevice     *device,
       return;
     }
 
-  fpi_sdcp_device_identify_complete (FP_SDCP_DEVICE (device), print->id, print->mac,
-                                     g_steal_pointer (&print->error));
+  if (print->error && print->error->domain == FP_DEVICE_RETRY)
+    {
+      fpi_sdcp_device_identify_retry (FP_SDCP_DEVICE (device),
+                                      g_steal_pointer (&print->error));
+      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
+        fpi_device_verify_complete (device, NULL);
+      else
+        fpi_device_identify_complete (device, NULL);
+    }
+  else
+    {
+      fpi_sdcp_device_identify_complete (FP_SDCP_DEVICE (device), print->id, print->mac,
+                                         g_steal_pointer (&print->error));
+    }
+
   fpi_ssm_mark_completed (self->task_ssm);
+}
+
+/* A finger interrupt does not guarantee a usable image; the reply to the check
+ * command tells whether there is one to identify. */
+static void
+egismoc_identify_sensor_check_cb (FpDevice     *device,
+                                  const guint8 *buffer_in,
+                                  gsize         length_in,
+                                  GError       *error)
+{
+  fp_dbg ("Identify sensor check callback");
+  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+  IdentifyPrint *identify_print = fpi_ssm_get_data (self->task_ssm);
+
+  if (error)
+    {
+      fpi_ssm_mark_failed (self->task_ssm, error);
+      return;
+    }
+
+  fp_dbg ("Sensor check status %04x", egismoc_response_status (buffer_in, length_in));
+
+  /* The sensor accepts a match attempt on a poor image, so let it decide. Without
+   * a match, ask for another touch instead of reporting a wrong finger. */
+  identify_print->error = egismoc_read_failure_to_retry (buffer_in, length_in);
+
+  if (!identify_print->error &&
+      !egismoc_validate_response_suffix (buffer_in, length_in,
+                                         rsp_read_success_suffix,
+                                         G_N_ELEMENTS (rsp_read_success_suffix)))
+    fp_warn ("Unexpected sensor check response (%" G_GSIZE_FORMAT " bytes, status %04x)",
+             length_in, egismoc_response_status (buffer_in, length_in));
+
+  fpi_ssm_next_state (self->task_ssm);
 }
 
 static void
@@ -1329,6 +1398,8 @@ egismoc_identify_check_cb (FpDevice     *device,
       return;
     }
 
+  fp_dbg ("Identify status %04x", egismoc_response_status (buffer_in, length_in));
+
   /* Check that the read payload indicates "match" */
   /* ETU906 firmware appends extra bytes between (m,id) and the suffix. */
   if (length_in >= EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE + SDCP_MAC_SIZE + SDCP_ENROLLMENT_ID_SIZE + G_N_ELEMENTS (rsp_identify_match_suffix) &&
@@ -1349,6 +1420,7 @@ egismoc_identify_check_cb (FpDevice     *device,
                                         + EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE
                                         + SDCP_MAC_SIZE,
                                         SDCP_ENROLLMENT_ID_SIZE);
+      g_clear_error (&identify_print->error);
     }
   /* If device was not successfully read (not a valid "not matched") */
   else if (length_in < EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE + G_N_ELEMENTS (rsp_identify_notmatch_suffix) ||
@@ -1356,13 +1428,18 @@ egismoc_identify_check_cb (FpDevice     *device,
                                                rsp_identify_notmatch_suffix,
                                                G_N_ELEMENTS (rsp_identify_notmatch_suffix)))
     {
-      g_propagate_error (&identify_print->error,
-                         fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                   "Unrecognized response from device"));
+      if (!identify_print->error)
+        identify_print->error = egismoc_read_failure_to_retry (buffer_in, length_in);
+      if (!identify_print->error)
+        identify_print->error =
+          fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                    "Unrecognized response from device "
+                                    "(%" G_GSIZE_FORMAT " bytes, status %04x)",
+                                    length_in,
+                                    egismoc_response_status (buffer_in, length_in));
     }
 
-  egismoc_exec_cmd (device, cmd_sensor_reset, G_N_ELEMENTS (cmd_sensor_reset),
-                    egismoc_identify_complete_cb);
+  fpi_ssm_next_state (self->task_ssm);
 }
 
 static void
@@ -1407,13 +1484,18 @@ egismoc_identify_run_state (FpiSsm   *ssm,
 
     case IDENTIFY_SENSOR_CHECK:
       egismoc_exec_cmd (device, cmd_sensor_check, G_N_ELEMENTS (cmd_sensor_check),
-                        egismoc_task_ssm_next_state_cb);
+                        egismoc_identify_sensor_check_cb);
       break;
 
     case IDENTIFY_CHECK:
       payload = egismoc_get_check_cmd (device, &payload_length);
       egismoc_exec_cmd (device, payload, payload_length,
                         egismoc_identify_check_cb);
+      break;
+
+    case IDENTIFY_COMPLETE_SENSOR_RESET:
+      egismoc_exec_cmd (device, cmd_sensor_reset, G_N_ELEMENTS (cmd_sensor_reset),
+                        egismoc_identify_complete_cb);
       break;
     }
 }

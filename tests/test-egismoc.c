@@ -163,7 +163,6 @@ test_cancel_drains_wait_ssm (void)
   fpi_ssm_set_data (self->task_ssm, &completion, NULL);
   fpi_ssm_start (self->task_ssm, ssm_completion);
 
-  self->wait_finger_start = 42;
   self->wait_finger_ssm = fpi_ssm_new (device, ssm_noop, 1);
   fpi_ssm_start (self->wait_finger_ssm, egismoc_wait_finger_ssm_done);
   egismoc_cancel (device);
@@ -183,7 +182,6 @@ test_cancel_drains_wait_ssm (void)
   g_clear_error (&completion.error);
   g_assert_null (self->task_ssm);
   g_assert_null (self->wait_finger_ssm);
-  g_assert_cmpint (self->wait_finger_start, ==, 0);
 }
 
 static void
@@ -391,6 +389,192 @@ test_transport_completion (void)
   g_assert_no_error (error);
 }
 
+/* The interrupt as ETU906 sends it: an event code, padding and two statuses. */
+static gsize
+make_interrupt (guint8 *buffer, const guint8 *event)
+{
+  const guint8 head[] = {0x00, 0x00, 0x00, 0x31};
+
+  memset (buffer, 0xff, 63);
+  memcpy (buffer, egismoc_read_prefix, G_N_ELEMENTS (egismoc_read_prefix));
+  memcpy (buffer + 10, head, sizeof (head));
+  memcpy (buffer + 14, event, 3);
+  memcpy (buffer + 59, rsp_sensor_has_finger_suffix, G_N_ELEMENTS (rsp_sensor_has_finger_suffix));
+  return 63;
+}
+
+static void
+test_wait_verify (FpDevice *device)
+{
+  const struct { guint8 event[3]; gboolean finger; } cases[] = {
+    { {0x17, 0x01, 0x20}, TRUE },  /* finger while identifying */
+    { {0x16, 0x02, 0x20}, TRUE },  /* finger while enrolling */
+    { {0x04, 0x17, 0x10}, FALSE }, /* an earlier capture was aborted */
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      guint8 buffer[64];
+      FpiSsm *ssm = fpi_ssm_new (device, ssm_noop, WAIT_FINGER_STATES);
+      FpiUsbTransfer transfer = { .ssm = ssm, .buffer = buffer };
+
+      fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
+      fpi_ssm_start (ssm, NULL);
+      transfer.actual_length = make_interrupt (buffer, cases[i].event);
+      egismoc_finger_on_sensor_cb (&transfer, device, NULL, NULL);
+      g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==,
+                       cases[i].finger ? WAIT_FINGER_ON_SENSOR : WAIT_FINGER_NOT_ON_SENSOR);
+      g_assert_cmpint (fp_device_get_finger_status (device), ==,
+                       cases[i].finger ? FP_FINGER_STATUS_PRESENT : FP_FINGER_STATUS_NEEDED);
+      fpi_ssm_free (ssm);
+    }
+
+  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+  fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
+  fpi_device_verify_complete (device, NULL);
+}
+
+static void
+test_wait_finger_events (void)
+{
+  g_autoptr(FpDevice) device = g_object_new (test_egis_device_get_type (), NULL);
+  g_autoptr(FpPrint) enrolled = g_object_ref_sink (fp_print_new (device));
+  g_autoptr(GError) error = NULL;
+  gboolean match;
+
+  FP_DEVICE_GET_CLASS (device)->verify = test_wait_verify;
+  g_assert_true (fp_device_open_sync (device, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (fp_device_verify_sync (device, enrolled, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (fp_device_close_sync (device, NULL, &error));
+  g_assert_no_error (error);
+}
+
+typedef struct
+{
+  const gchar *name;
+  guint16      check_status;
+  guint16      identify_status;
+  GQuark       domain;
+  gint         code;
+  gsize        identify_length;
+} IdentifyCase;
+
+/* Only the two status bytes vary; everything else is a well-formed reply. */
+static void
+make_status_reply (guint8 *buffer, gsize length, guint16 status)
+{
+  memset (buffer, 0, length);
+  memcpy (buffer, egismoc_read_prefix, G_N_ELEMENTS (egismoc_read_prefix));
+  set_frame_length (buffer, length);
+  buffer[length - 2] = status >> 8;
+  buffer[length - 1] = status & 0xff;
+}
+
+static void
+test_identify_run_state (FpiSsm *ssm,
+                         FpDevice *device)
+{
+  const IdentifyCase *test = g_object_get_data (G_OBJECT (device), "case");
+  guint8 reply[128];
+
+  switch (fpi_ssm_get_cur_state (ssm))
+    {
+    case IDENTIFY_SENSOR_CHECK:
+      make_status_reply (reply, 16, test->check_status);
+      egismoc_identify_sensor_check_cb (device, reply, 16, NULL);
+      break;
+
+    case IDENTIFY_CHECK:
+      g_object_set_data (G_OBJECT (device), "identify-sent", GINT_TO_POINTER (TRUE));
+      make_status_reply (reply, test->identify_length, test->identify_status);
+      egismoc_identify_check_cb (device, reply, test->identify_length, NULL);
+      break;
+
+    case IDENTIFY_COMPLETE_SENSOR_RESET:
+      make_status_reply (reply, 16, 0x9000);
+      egismoc_identify_complete_cb (device, reply, 16, NULL);
+      break;
+
+    default:
+      fpi_ssm_next_state (ssm);
+      break;
+    }
+}
+
+static void
+test_egis_verify (FpDevice *device)
+{
+  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+  g_autoptr(GBytes) nonce = g_bytes_new_take (g_malloc0 (SDCP_NONCE_SIZE), SDCP_NONCE_SIZE);
+
+  fpi_sdcp_device_set_identify_data (FP_SDCP_DEVICE (device), g_steal_pointer (&nonce));
+  self->task_ssm = fpi_ssm_new (device, test_identify_run_state, IDENTIFY_STATES);
+  fpi_ssm_set_data (self->task_ssm, g_new0 (IdentifyPrint, 1), identify_print_free);
+  fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+}
+
+static void
+test_identify_statuses (void)
+{
+  const IdentifyCase cases[] = {
+    { "off center, no match", 0x6491, 0x9004, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER, 16 },
+    { "poor image, no match", 0x6495, 0x9004, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER, 16 },
+    { "no image", 0x6498, 0x6f00, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER, 16 },
+    { "image lost at identify", 0x9000, 0x6498, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER, 16 },
+    { "no match", 0x9000, 0x9004, 0, 0, 16 },
+    { "unknown check status", 0x6f01, 0x9004, 0, 0, 16 },
+    { "unknown identify status", 0x9000, 0x6f00, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, 16 },
+    /* A success status without an authenticated identity is not a match. */
+    { "success without identity", 0x9000, 0x9000, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, 16 },
+    /* A poor image does not hide a match, and the identity is still checked. */
+    { "poor image, forged identity", 0x6495, 0x9000, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED, 128 },
+  };
+
+  g_autoptr(FpDevice) device = g_object_new (test_egis_device_get_type (), NULL);
+  g_autoptr(FpPrint) enrolled = g_object_ref_sink (fp_print_new (device));
+  g_autoptr(GBytes) secret = g_bytes_new_take (g_malloc0 (SDCP_APPLICATION_SECRET_SIZE), SDCP_APPLICATION_SECRET_SIZE);
+  g_autoptr(GError) error = NULL;
+
+  g_object_set (device, "sdcp-data", secret, NULL);
+  FP_DEVICE_GET_CLASS (device)->verify = test_egis_verify;
+  g_assert_true (fp_device_open_sync (device, NULL, &error));
+  g_assert_no_error (error);
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      gboolean match = TRUE;
+      gboolean success;
+
+      g_test_message ("%s", cases[i].name);
+      g_object_set_data (G_OBJECT (device), "case", (gpointer) &cases[i]);
+      g_object_set_data (G_OBJECT (device), "identify-sent", NULL);
+      if (cases[i].check_status == 0x6f01)
+        g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*16 bytes, status 6f01*");
+
+      success = fp_device_verify_sync (device, enrolled, NULL, NULL, NULL, &match, NULL, &error);
+      g_test_assert_expected_messages ();
+
+      g_assert_false (match);
+      g_assert_cmpint (success, ==, cases[i].domain == 0);
+      if (cases[i].domain)
+        g_assert_error (error, cases[i].domain, cases[i].code);
+      else
+        g_assert_no_error (error);
+      if (cases[i].code == FP_DEVICE_ERROR_PROTO && cases[i].identify_status == 0x6f00)
+        g_assert_nonnull (strstr (error->message, "16 bytes, status 6f00"));
+      g_clear_error (&error);
+
+      g_assert_nonnull (g_object_get_data (G_OBJECT (device), "identify-sent"));
+      g_assert_null (FPI_DEVICE_EGISMOC (device)->task_ssm);
+      g_assert_cmpint (fpi_device_get_current_action (device), ==, FPI_DEVICE_ACTION_NONE);
+    }
+
+  g_assert_true (fp_device_close_sync (device, NULL, &error));
+  g_assert_no_error (error);
+}
+
 static void
 test_delete_command_lengths (void)
 {
@@ -425,5 +609,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egismoc/delete-invalid-id", test_delete_missing_id_done);
   g_test_add_func ("/egismoc/empty-clear", test_empty_clear_completes);
   g_test_add_func ("/egismoc/transport-completion", test_transport_completion);
+  g_test_add_func ("/egismoc/wait-finger-events", test_wait_finger_events);
+  g_test_add_func ("/egismoc/identify-statuses", test_identify_statuses);
   return g_test_run ();
 }
