@@ -42,14 +42,12 @@ G_DECLARE_FINAL_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FPI, DEVICE_EGISMOC,
 #define EGISMOC_USB_CONTROL_TIMEOUT 5000
 #define EGISMOC_USB_SEND_TIMEOUT 5000
 #define EGISMOC_USB_RECV_TIMEOUT 5000
-#define EGISMOC_USB_INTERRUPT_TIMEOUT 60000
 
 #define EGISMOC_USB_IN_RECV_LENGTH 4096
 #define EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH 64
 
 #define EGISMOC_MAX_ENROLL_STAGES_DEFAULT 10
 #define EGISMOC_MAX_ENROLL_NUM 10
-#define EGISMOC_FINGER_ON_SENSOR_TIMEOUT_USEC (10 * G_USEC_PER_SEC)
 
 #define EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE 15
 #define EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE 14
@@ -70,6 +68,7 @@ static const guint8 cmd_fw_version[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x7f, 0x00
 static const guint8 rsp_fw_version_suffix[] = {0x90, 0x00};
 
 static const guint8 rsp_sensor_has_finger_suffix[] = {0x90, 0x00, 0x90, 0x00};
+static const guint8 rsp_capture_aborted_prefix[] = {0x00, 0x00, 0x00, 0x31, 0x04};
 
 /* Empty List response in the captured Egis protocol. */
 static const guint8 rsp_list_empty_suffix[] = {0x65, 0xfe};
@@ -172,6 +171,7 @@ typedef enum {
   IDENTIFY_WAIT_FINGER,
   IDENTIFY_SENSOR_CHECK,
   IDENTIFY_CHECK,
+  IDENTIFY_COMPLETE_SENSOR_RESET,
   IDENTIFY_STATES,
 } IdentifyStates;
 
